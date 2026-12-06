@@ -574,6 +574,11 @@ async function routeAfterAuthentication() {
   await enterWithLastProfile({ restoreWebOsRoute: true });
 }
 
+function isAppDocumentHidden() {
+  const doc = globalThis.document;
+  return doc?.visibilityState === "hidden" || doc?.webkitHidden === true;
+}
+
 function setupWebOsAppLifecycle() {
   if (!Platform.isWebOS()) {
     return;
@@ -621,11 +626,25 @@ function setupWebOsAppLifecycle() {
 
   // webOS keeps the app resident when it is backgrounded. Re-opening can fire
   // a launch event on the existing JS context instead of reloading the page.
+  // A page that webOS preloaded while the TV boots is still hidden: do not
+  // start the foreground sync/Home work until it is actually visible.
   let recovering = false;
-  const recover = async ({ titleLaunch = false } = {}) => {
+  let pendingRecoverOptions = null;
+  const recover = async (options = {}) => {
     if (recovering || !appShellRendered) {
       return;
     }
+    const requested = options && typeof options === "object" ? options : {};
+    if (isAppDocumentHidden()) {
+      pendingRecoverOptions = { ...(pendingRecoverOptions || {}), ...requested };
+      globalThis.__NUVIO_DIAG__?.log?.("recover deferred: app hidden");
+      return;
+    }
+    const effective = pendingRecoverOptions
+      ? { ...pendingRecoverOptions, ...requested }
+      : requested;
+    pendingRecoverOptions = null;
+    const { titleLaunch = false } = effective;
     void DeviceSessionRegistration.requestForegroundRegistration();
     ProviderCredentialSyncService.requestForegroundPull();
     MediaServerSyncService.requestForegroundPull();
@@ -856,6 +875,24 @@ function setupPluginServiceLifecycle() {
   });
 }
 
+function waitForAppVisible() {
+  if (!isAppDocumentHidden()) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onVisible = () => {
+      if (isAppDocumentHidden()) {
+        return;
+      }
+      globalThis.document?.removeEventListener?.("visibilitychange", onVisible);
+      globalThis.document?.removeEventListener?.("webkitvisibilitychange", onVisible);
+      resolve();
+    };
+    globalThis.document?.addEventListener?.("visibilitychange", onVisible);
+    globalThis.document?.addEventListener?.("webkitvisibilitychange", onVisible);
+  });
+}
+
 async function bootstrapApp() {
   markBootStage("Rendering application shell");
   renderAppShell();
@@ -918,6 +955,15 @@ async function bootstrapApp() {
   runAfterFirstHomePaint(() => {
     void checkForAppUpdateOnStartup();
   });
+
+  globalThis.__NUVIO_DIAG__?.log?.(
+    `bootstrap visibility=${globalThis.document?.visibilityState} webkitHidden=${globalThis.document?.webkitHidden}`
+  );
+  if (isAppDocumentHidden()) {
+    globalThis.__NUVIO_DIAG__?.log?.("bootstrap waiting for visible");
+    await waitForAppVisible();
+    globalThis.__NUVIO_DIAG__?.log?.("bootstrap visible, restoring session");
+  }
 
   markBootStage("Restoring session");
   DeviceSessionRegistration.start();
